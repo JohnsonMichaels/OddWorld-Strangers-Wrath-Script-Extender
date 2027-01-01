@@ -18,6 +18,7 @@
 #include "features.h"     // FEAT_RAYTRACE gates every call into the tracer
 #include "modregistry.h"
 #include "glspy.h"
+#include "gamebuild.h"    // the frame-texture lookup needs the known build
 #include "wind.h"
 #include <gl/GL.h>
 #include <string>
@@ -1543,6 +1544,69 @@ bool SWSE_GfxReady() { return g_ready; }
 
 static bool g_firstEnabledFrame = true;
 
+// ---- the finished frame, without copying it --------------------------------
+// The game renders everything, UI included, into a texture of its own and blits
+// that to the window as the last thing before the swap (0x6B3000). So at swap
+// time the finished frame is still on the card, and the effect can sample it.
+//
+// Copying it instead - glReadPixels below, or glCopyTexSubImage2D - stalls now
+// and then for 1.1-1.6 SECONDS on an RTX 5080 (driver 610.88) at 3840x2160.
+// Measured with GL timestamps in a plugin doing the same copy: copy 1573-1723
+// ms, its shaders 0.3 ms, and no stall once it sampled the texture instead.
+//
+// Not in it: the game's own FXAA (antialiasing=1), which is part of the blit.
+#define PIC_SURFACE   0x635850u     // -> the surface the scene and UI end up in
+#define PIC_MAP_MASK  0x64CA30u     // surface address -> its GL side, a hash
+#define PIC_MAP       0x64CA3Cu     // table; the lookup is the game's 0x6B1C80
+typedef void (APIENTRY* PFNGLBINDSAMPLER_)(GLuint, GLuint);
+typedef void (APIENTRY* PFNGLGENSAMPLERS_)(GLsizei, GLuint*);
+typedef void (APIENTRY* PFNGLSAMPLERPARAMETERI_)(GLuint, GLenum, GLint);
+static PFNGLBINDSAMPLER_ p_glBindSampler = nullptr;
+static GLuint            g_picSampler = 0;
+
+static GLuint LookUpPicture(int w, int h) {
+    __try {
+        uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+        unsigned key = *(unsigned*)(base + PIC_SURFACE), mask = *(unsigned*)(base + PIC_MAP_MASK);
+        unsigned* map = *(unsigned**)(base + PIC_MAP);
+        if (!key || !map) return 0;
+        unsigned x = (key >> 6) ^ key; x = (x >> 4) ^ key; x = (x >> 4) ^ key; x = (x >> 3) ^ key;
+        unsigned* n = (unsigned*)(uintptr_t)map[x & mask];
+        for (int i = 0; n && i < 256; i++, n = (unsigned*)(uintptr_t)n[1]) {
+            if (n[0] != key) continue;
+            unsigned pw = n[(0x2C - 4) / 4], ph = n[(0x30 - 4) / 4], id = n[(0x50 - 4) / 4];
+            // The window's size, or that times 2..4 with supersampling.
+            if (!id || pw < (unsigned)w || ph < (unsigned)h || pw % (unsigned)w || ph % (unsigned)h || pw / w != ph / h) return 0;
+            return (GLuint)id;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return 0;
+}
+
+// 0: not on this build of the game, or not found - then the frame is copied.
+static GLuint GamePicture(int w, int h) {
+    static bool tried = false;
+    if (SWSE_GameBuildSafeMode()) return 0;
+    if (!tried) {
+        tried = true;
+        typedef PROC(WINAPI* wglGPA_t)(LPCSTR);
+        wglGPA_t gpa = (wglGPA_t)GetProcAddress(GetModuleHandleA("opengl32.dll"), "wglGetProcAddress");
+        PFNGLGENSAMPLERS_ gen = gpa ? (PFNGLGENSAMPLERS_)gpa("glGenSamplers") : nullptr;
+        PFNGLSAMPLERPARAMETERI_ par = gpa ? (PFNGLSAMPLERPARAMETERI_)gpa("glSamplerParameteri") : nullptr;
+        p_glBindSampler = gpa ? (PFNGLBINDSAMPLER_)gpa("glBindSampler") : nullptr;
+        if (gen && par && p_glBindSampler) {        // filter and clamp of our own: the texture's stay as they are
+            gen(1, &g_picSampler);
+            par(g_picSampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            par(g_picSampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            par(g_picSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            par(g_picSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+    }
+    if (!g_picSampler) return 0;
+    GLuint id = LookUpPicture(w, h);
+    return id && glIsTexture(id) ? id : 0;
+}
+
 // All GL work in one function with NO C++ objects, so it can be wrapped in SEH.
 // On the first enabled frame it logs each step; if a step faults, the log shows
 // the last step reached -> we know exactly which GL call is unsupported.
@@ -1589,12 +1653,15 @@ static void RenderRaw(int w, int h) {
     // The material mask lives in destination alpha, so with stamping on the
     // capture widens to RGBA (+33% readback). RGB otherwise - no idle cost.
     bool maskA = g_params.ssrMaskStamp > 0.5f;
+    GLuint picture = maskA ? 0 : GamePicture(w, h);
+    GLuint sceneTex = picture ? picture : g_tex;    // what uScene samples, on unit 0
+    GLint  savedSampler = 0;
     GLenum capFmt = maskA ? GL_RGBA : GL_RGB;
     int nbytes = w * h * (maskA ? 4 : 3);
-    if (nbytes != g_cpuSize) {
+    if (!picture && nbytes != g_cpuSize) {
         free(g_cpu); g_cpu = (unsigned char*)malloc(nbytes); g_cpuSize = nbytes;
     }
-    if (!g_cpu) { if (trace) LogC("gfx step: CPU alloc FAILED"); glPopAttrib(); return; }
+    if (!picture && !g_cpu) { if (trace) LogC("gfx step: CPU alloc FAILED"); glPopAttrib(); return; }
     // ROOT CAUSE FIX: the game leaves GL_UNPACK_ROW_LENGTH (and friends) set for
     // its own texture uploads. glPushAttrib does NOT save pixel-store state, so
     // that leaked into our glTexImage2D -> wrong stride -> 3x tripling. Reset ALL
@@ -1608,6 +1675,11 @@ static void RenderRaw(int w, int h) {
     glPixelStorei(0x0D03 /*GL_PACK_SKIP_ROWS*/,     0);
     glPixelStorei(0x0D04 /*GL_PACK_SKIP_PIXELS*/,   0);
     glPixelStorei(0x0D05 /*GL_PACK_ALIGNMENT*/,     1);
+    if (picture) {
+        glGetIntegerv(0x8919 /*GL_SAMPLER_BINDING*/, &savedSampler);
+        glBindTexture(GL_TEXTURE_2D, picture);
+        p_glBindSampler(0, g_picSampler);
+    } else {
     glReadPixels(0, 0, w, h, capFmt, GL_UNSIGNED_BYTE, g_cpu);
     // Format changes force a realloc too: glTexSubImage2D RGBA into an RGB
     // texture "works" - by silently dropping the alpha the mask rides in.
@@ -1622,7 +1694,9 @@ static void RenderRaw(int w, int h) {
     } else {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, capFmt, GL_UNSIGNED_BYTE, g_cpu);
     }
-    if (trace) LogC("gfx step: frame captured (glReadPixels->glTexImage2D)");
+    }
+    if (trace) LogC(picture ? "gfx step: sampling the game's own frame texture, no copy"
+                            : "gfx step: frame captured (glReadPixels->glTexImage2D)");
 
     // Bind the GAME'S scene depth TEXTURE directly to unit 1 (found live by the
     // FBO hook). This is the real per-pixel scene depth - no readback needed.
@@ -1883,7 +1957,7 @@ static void RenderRaw(int w, int h) {
             p_glActiveTexture(GL_TEXTURE0 + 2);
             glBindTexture(GL_TEXTURE_2D, giDenoised ? g_giTexC : accumTex);
             p_glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, g_tex);
+            glBindTexture(GL_TEXTURE_2D, sceneTex);
         }
     }
 
@@ -1916,6 +1990,7 @@ static void RenderRaw(int w, int h) {
     if (trace) LogC("gfx step: quad drawn (NDC)");
 
     // restore state
+    if (picture) p_glBindSampler(0, (GLuint)savedSampler);
     glPopClientAttrib();   // restore the game's pixel-store settings
     glPopAttrib();
     if (p_glActiveTexture) p_glActiveTexture(GL_TEXTURE0);

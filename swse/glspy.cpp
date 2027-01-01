@@ -389,8 +389,8 @@ static HdTex* HdLookup(unsigned hash) {
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) { t->state = 2; return t; }
     DWORD sz = GetFileSize(f, NULL), rd = 0;
-    unsigned char* buf = (unsigned char*)malloc(sz);
-    if (!buf || !ReadFile(f, buf, sz, &rd, NULL) || rd != sz || sz < 20
+    unsigned char* buf = (sz >= 20 && sz != INVALID_FILE_SIZE) ? (unsigned char*)malloc(sz) : nullptr;
+    if (!buf || !ReadFile(f, buf, sz, &rd, NULL) || rd != sz
         || memcmp(buf, "OFT1", 4) != 0) {
         CloseHandle(f); free(buf); t->state = 2; return t;
     }
@@ -399,6 +399,18 @@ static HdTex* HdLookup(unsigned hash) {
     t->w      = *(unsigned*)(buf + 8);
     t->h      = *(unsigned*)(buf + 12);
     t->levels = *(unsigned*)(buf + 16);
+    // The upload walks `levels` sizes through the file. Check once that they
+    // all lie inside it: a cut-off or hand-made .oft must not be read past.
+    {
+        DWORD at = 20; bool ok = t->levels >= 1 && t->levels <= 16 && t->w && t->h;
+        for (unsigned lv = 0; ok && lv < t->levels; lv++) {
+            if (sz - at < 4) { ok = false; break; }
+            DWORD lsz = *(unsigned*)(buf + at); at += 4;
+            if (lsz > sz - at) { ok = false; break; }
+            at += lsz;
+        }
+        if (!ok) { free(buf); t->state = 2; return t; }
+    }
     t->blob   = buf;                        // keep whole file; levels at +20
     t->state  = 1;
     char b[160];
@@ -414,6 +426,18 @@ static void APIENTRY HookedCompTex2D(GLenum target, GLint level, GLenum ifmt,
     GLint bound = 0; glGetIntegerv(0x8069 /*GL_TEXTURE_BINDING_2D*/, &bound);
 
     bool handled = false;
+    // Everything below is about the texture bound to GL_TEXTURE_2D. A cube-map
+    // face goes to another texture: it must neither be filed under that id nor
+    // have its mips swallowed because of it.
+    if (target != GL_TEXTURE_2D) {
+        r_compTex(target, level, ifmt, w, h, border, size, data);
+        WriteJump((void*)r_compTex, (void*)&HookedCompTex2D);
+        return;
+    }
+    // ANY new level 0 ends the previous substitution, also one too small to be
+    // fingerprinted below: a recycled id that now holds a 32-pixel texture
+    // would otherwise lose its whole mip chain.
+    if (level == 0) ClearSubbed();
     if (level == 0 && data && size >= 64 && w >= 64) {
         unsigned hash = Fnv1a((const unsigned char*)data, size < 4096 ? size : 4096)
                         ^ ((unsigned)w * 73856093u) ^ ((unsigned)h * 19349663u);
@@ -728,7 +752,13 @@ static void APIENTRY HookedBindFBO(GLenum target, GLuint fbo) {
     // Remember the last real colour attachment before we leave for fbo=0.
     // Only accept a screen-shaped target: the shadow/dof passes attach 512x512
     // and other odd sizes, and those are not the scene.
-    if (fbo != 0 && r_getAtt) {
+    //
+    // Only while one of the game's own FBOs is still bound (g_lastFbo). Asked
+    // of the window's framebuffer this query is a GL error, and a GL error
+    // stays queued until someone calls glGetError. The game does, right after
+    // it creates an instancing vertex buffer (0x6BC4E6): it then reads OUR
+    // error, takes its own buffer as failed and does not draw that batch.
+    if (fbo != 0 && g_lastFbo != 0 && r_getAtt) {
         GLint ct = 0, cn = 0;
         r_getAtt(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_FB_ATT_OBJ_TYPE, &ct);
         r_getAtt(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_FB_ATT_OBJ_NAME, &cn);
@@ -768,7 +798,7 @@ static void APIENTRY HookedBindFBO(GLenum target, GLuint fbo) {
         GLint vp[4] = {0,0,0,0};
         glGetIntegerv(GL_VIEWPORT, vp);
         GLint ctype = 0, cname = 0;
-        if (r_getAtt) {
+        if (r_getAtt && fbo != 0) {       // not of the window's framebuffer: a GL error
             r_getAtt(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_FB_ATT_OBJ_TYPE, &ctype);
             r_getAtt(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_FB_ATT_OBJ_NAME, &cname);
         }
