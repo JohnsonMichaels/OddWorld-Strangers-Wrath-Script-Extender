@@ -728,7 +728,13 @@ static void APIENTRY HookedBindFBO(GLenum target, GLuint fbo) {
     // Remember the last real colour attachment before we leave for fbo=0.
     // Only accept a screen-shaped target: the shadow/dof passes attach 512x512
     // and other odd sizes, and those are not the scene.
-    if (fbo != 0 && r_getAtt) {
+    //
+    // Only while one of the game's own FBOs is still bound (g_lastFbo). Asked
+    // of the window's framebuffer this query is a GL error, and a GL error
+    // stays queued until someone calls glGetError. The game does, right after
+    // it creates an instancing vertex buffer (0x6BC4E6): it then reads OUR
+    // error, takes its own buffer as failed and does not draw that batch.
+    if (fbo != 0 && g_lastFbo != 0 && r_getAtt) {
         GLint ct = 0, cn = 0;
         r_getAtt(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_FB_ATT_OBJ_TYPE, &ct);
         r_getAtt(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_FB_ATT_OBJ_NAME, &cn);
@@ -768,7 +774,7 @@ static void APIENTRY HookedBindFBO(GLenum target, GLuint fbo) {
         GLint vp[4] = {0,0,0,0};
         glGetIntegerv(GL_VIEWPORT, vp);
         GLint ctype = 0, cname = 0;
-        if (r_getAtt) {
+        if (r_getAtt && fbo != 0) {       // not of the window's framebuffer: a GL error
             r_getAtt(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_FB_ATT_OBJ_TYPE, &ctype);
             r_getAtt(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_FB_ATT_OBJ_NAME, &cname);
         }
