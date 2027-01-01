@@ -24,6 +24,7 @@ static void ClipUnproj(const float* m, float x, float y, float z, float* out) {
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "swayinject.h"    // where the sway goes in a vertex program
 
 #define GL_VERTEX_PROGRAM_ARB       0x8620
 #define GL_PROGRAM_LENGTH_ARB       0x8627
@@ -258,7 +259,9 @@ static bool Inject(GLuint id, char* work, int workMax) {
         const char* pc = strstr(src, "PARAM c[");
         if (pc) {
             int rows = atoi(pc + 8);
-            if (rows > MAX_CONST_ROWS) {
+            // Rows alone are not the test: the batched plants (VS_DECORATOR) carry a table of
+            // matrices just as long. A character also reads its weights and unpacks bones.
+            if (rows > MAX_CONST_ROWS && SwayLooksSkinned(src)) {
                 char b[160];
                 wsprintfA(b, "wind: program %u REJECTED - PARAM c[%d] is a skinned "
                              "character program, not foliage", id, rows);
@@ -270,335 +273,23 @@ static bool Inject(GLuint id, char* work, int workMax) {
         }
     }
 
-    // Find where the local-space position is produced.
+    // Where the sway and the push go is worked out in swayinject.h, by what the
+    // instructions compute and not by which one reads vertex.attrib[0] first:
     //
-    // The first version anchored on the literal "MUL R0, vertex.attrib[0], c["
-    // and only 3 of 213 programs matched. Cg's -O3 output is not one fixed
-    // shape: the scale and bias are sometimes two instructions (MUL then ADD)
-    // and sometimes fused into a single MAD, and the temp is not always R0.
-    // So anchor on the first instruction that READS vertex.attrib[0], take its
-    // destination register, and only chase a following ADD when the first
-    // instruction was a bare MUL.
-    const char* a0 = strstr(src, "vertex.attrib[0]");
-    if (!a0) { free(src); return false; }        // no position input: not ours
-    const char* ls = a0;
-    while (ls > src && *(ls - 1) != '\n') ls--;  // rewind to the line start
-    while (*ls == ' ' || *ls == '\t') ls++;
-
-    char op[8] = {0};
-    for (int i = 0; i < 7 && ls[i] && ls[i] != ' '; i++) op[i] = ls[i];
-
-    char dst[24] = {0};
-    {
-        const char* p = ls;
-        while (*p && *p != ' ') p++;             // past the opcode
-        while (*p == ' ') p++;
-        int di = 0;
-        for (; *p && *p != ',' && *p != ' ' && *p != '.' && di < 23; p++)
-            dst[di++] = *p;                      // register name, swizzle dropped
-    }
-    if (!dst[0] || dst[0] == 'r') { free(src); return false; }
-
-    const char* insertAfter = strchr(ls, '\n');
-    if (!insertAfter) { free(src); return false; }
-    insertAfter++;
-
-    if (!strcmp(op, "MUL")) {
-        // the bias is a separate ADD; the position is not final until after it
-        bool found = false;
-        const char* scan = insertAfter;
-        for (int guard = 0; scan && *scan && guard < 8; guard++) {
-            const char* s = scan;
-            while (*s == ' ' || *s == '\t') s++;
-            const char* eol = strchr(s, '\n');
-            if (!eol) break;
-            if (!strncmp(s, "ADD ", 4)) {
-                char seg[256];
-                int n = (int)(eol - s); if (n > 255) n = 255;
-                memcpy(seg, s, n); seg[n] = 0;
-                if (strstr(seg, dst)) {
-                    char nd[24] = {0};
-                    const char* p = s + 4;
-                    while (*p == ' ') p++;
-                    int di = 0;
-                    for (; *p && *p != ',' && *p != ' ' && *p != '.' && di < 23; p++)
-                        nd[di++] = *p;
-                    if (nd[0]) lstrcpynA(dst, nd, 24);
-                    insertAfter = eol + 1;
-                    found = true;
-                    break;
-                }
-            }
-            scan = eol + 1;
-        }
-        if (!found) { free(src); return false; }
-    }
-
-    // Which local axis is UP. Not derivable from the shader - the vertex
-    // programs only reveal the projection convention, not the model's own
-    // orientation - so it is a switch, set by looking at the result.
-    // Declared here because the player push needs it too, for the size gate.
-    const char* up = (g_upAxis == 0) ? "y" : "z";
-    const char* h1 = "x";
-    const char* h2 = (g_upAxis == 0) ? "z" : "y";
-
-    // ---- second injection point: WORLD space -----------------------------
-    //
-    // The wind bend goes in local space, but "away from the player" is a
-    // world-space direction, and rotating one into the other would need the
-    // inverse of each plant's instance transform. So the player push is
-    // applied AFTER the instance transform instead, where both the plant
-    // position and the direction are in world space and the maths is exact.
-    //
-    // The model transform is the run of DP4s that READ the local-position
-    // register; the last of them completes the world position.
-    //
-    // This used to look for DP4s reading `vertex.attrib[`, on the belief that a
-    // program without that run was static geometry already in world space. That
-    // was wrong: only the 2 attrib-instanced plant programs matched, and every
-    // other injected program fell through to a fallback that pushed the LOCAL
-    // register. Pushing local subtracts a world-space player position from a
-    // local one, so the distance test fires on whatever geometry happens to have
-    // local coordinates near the player's world coordinates, at full strength,
-    // in a direction that is not radially outward. That is the poles that bend
-    // when you approach, indoors included, and why foliage off makes it stop.
-    //
-    // The census across all 137 captured programs is three shapes, not two:
-    //
-    //  2  instanced      DP4 run against vertex.attrib[] rows -> world register
-    //  21 two-stage      same shape with the matrix in c[] constants:
-    //                        MUL R0, vertex.attrib[0], c[10];  dequantise
-    //                        ADD R1, R0, c[13];                R1 = LOCAL
-    //                        DP4 R0.x, R1, c[2]; ...           R0 = world stage
-    //                        DP4 result.position.x, R0, c[6];  clip
-    //  113 single-stage  one composed matrix, local straight to clip:
-    //                        DP4 result.position.x, R0, c[1];
-    //                    NO world register exists in these programs.
-    //
-    // Keying on the local register handles all three: the 2 pick the same
-    // register as before (tuned behaviour unchanged), the 21 get a correct push
-    // (their picked register was taint-checked to feed result.position on every
-    // one), and on the 113 the last consumer of the local position IS
-    // result.position, so wdst lands on "result" and the push is DECLINED. The
-    // old code pushed the local register on all 113 - that is the pole class.
-    // The failure polarity flips from corruption to omission, which is the
-    // right direction for geometry we cannot classify.
-    char wdst[24] = {0};
-    const char* worldAfter = nullptr;
-    {
-        // Scan until the local register is OVERWRITTEN, not for a fixed number of
-        // lines. Both bounds matter. A fixed window can end before the model
-        // transform in a longer program, and scanning past the overwrite is worse
-        // than useless: program 3 does `DP4 R1.x, R0, c[2]` after its world run,
-        // so a later DP4 reading R1 would be reading a different value entirely
-        // and would nominate the wrong register. The live range of the local
-        // position is exactly the region where a consumer of it means what we
-        // think it means.
-        const char* scan = insertAfter;
-        for (int guard = 0; scan && *scan && guard < 256; guard++) {
-            const char* s = scan;
-            while (*s == ' ' || *s == '\t') s++;
-            const char* eol = strchr(s, '\n');
-            if (!eol) break;
-
-            // Destination of this instruction, whatever the opcode.
-            const char* p = s;
-            while (*p && *p != ' ' && p < eol) p++;      // past the opcode
-            while (*p == ' ') p++;
-            char nd[24] = {0};
-            int di = 0;
-            // p < eol keeps a line with no operands ("END") from parsing into
-            // the next line; nd would be harmless garbage, but not by design.
-            for (; p < eol && *p != ',' && *p != ' ' && *p != '.' && di < 23; p++)
-                nd[di++] = *p;
-
-            if (!strncmp(s, "DP4 ", 4)) {
-                const char* comma = strchr(p, ',');
-                if (nd[0] && comma && comma < eol) {
-                    const char* q = comma + 1;
-                    while (*q == ' ') q++;
-                    char s0[24] = {0};
-                    int si = 0;
-                    for (; *q && *q != ',' && *q != ' ' && *q != '.' && si < 23; q++)
-                        s0[si++] = *q;
-                    // Whole-name compare: a strstr would match R1 inside R10.
-                    //
-                    // This condition used to ALSO require the transform to read
-                    // vertex.attrib[] - an instanced transform - as the way to
-                    // keep the push off character meshes. That was the right
-                    // instinct aimed at the wrong discriminator: it cost the
-                    // push on every c[]-matrix PLANT program too, leaving 2 of
-                    // 57 eligible (measured against the full dump; ~34 are
-                    // legitimate two-stage plant programs).
-                    //
-                    // Character exclusion is now owned by the constant-row
-                    // guard at the top of Inject(): a skinned program declares
-                    // c[111]+ and is refused before any of this code runs, so
-                    // any program reaching this point has already been proven
-                    // non-character. The instanced test is therefore removed,
-                    // restoring the push to every plant whose DP4 run consumes
-                    // the local position - however its matrix is sourced.
-                    if (!lstrcmpA(s0, dst)) {
-                        lstrcpynA(wdst, nd, 24);
-                        worldAfter = eol + 1;
-                    }
-                }
-            }
-            // End of the local position's live range.
-            if (nd[0] && !lstrcmpA(nd, dst)) break;
-            scan = eol + 1;
-        }
-    }
-    // No DP4 consumes the local position, so there is no world-space register to
-    // push. Guessing one is what caused the bug above, so decline instead - the
-    // same call already made when the transform goes straight into result.*.
-    if (!worldAfter) { lstrcpynA(wdst, "result", 24); worldAfter = insertAfter; }
-
-    // The push READS the world position back, and in ARB assembly `result.*`
-    // registers are WRITE-ONLY - reading one is GL_INVALID_OPERATION, which is
-    // exactly how programs 115 and 153 failed. Some programs transform
-    // straight into result.position rather than through a temp, so when that
-    // happens the push is dropped for that program and only the wind is
-    // injected. Losing the push on a few programs beats losing both.
-    bool canPush = strncmp(wdst, "result", 6) != 0;
-
-    // World up is Z for this engine (research/PLAYER_FACING.md; `up` moves
-    // along Z since 1.1), so the plane the player pushes through is the two
-    // non-up axes - see the h1/h2 note below.
-    char push[1536];   // ~719 worst case; wsprintfA does not bounds-check
-    push[0] = 0;
-    if (!canPush) {
-        worldAfter = insertAfter;     // nothing to insert, keep the segments valid
-    } else {
-    // "Away from the player" must be measured in the GROUND plane, which is
-    // the two non-up axes. This used to be hardcoded to .x/.z while the up
-    // axis is Z, so it mixed one horizontal axis with the vertical one: the
-    // grass was displaced in a vertical plane instead of radially outward,
-    // and the player's HEIGHT counted towards the distance. Players described
-    // it exactly right - it bent diagonally rather than around you, and
-    // jumping changed the effect because jumping changed the "distance".
-    //
-    // h1/h2 are the same horizontal pair the sway already uses, so both halves
-    // of the effect now agree about which way is up.
-    const char* p1 = h1;                              // "x"
-    const char* p2 = h2;                              // "y" when Z is up
-    wsprintfA(push,
-              "SUB swseU.x, %s.%s, swsep.%s;\n"          // d1 from player
-              "SUB swseU.z, %s.%s, swsep.%s;\n"          // d2 from player
-              "MUL swseU.y, swseU.x, swseU.x;\n"
-              "MAD swseU.y, swseU.z, swseU.z, swseU.y;\n"   // dist^2 (ground plane)
-              "ADD swseU.y, swseU.y, swsec.w;\n"            // avoid RSQ(0)
-              "RSQ swseU.w, swseU.y;\n"                     // 1/dist
-              "MAD swseU.y, -swseU.y, swsep.w, swsec.y;\n"  // 1 - d2/r2
-              "MAX swseU.y, swseU.y, swsec.x;\n"            // clamp at 0
-              // NOTE: the falloff stays LINEAR on purpose. A squared falloff
-              // eases more prettily at the radius edge, but it also weakens the
-              // whole effect, and adding it alongside the axis fix made a tuned
-              // setup read as "nothing moves at all" - two changes at once,
-              // neither verifiable. Tune strength/radius in wind.txt instead.
-              "MUL swseU.y, swseU.y, swseq.x;\n"            // * push strength
-              // SIZE GATE: only grass and small plants part around the player;
-              // a tree must not shift when walked past. This uses the RAW
-              // local height, not the saturated one - saturation deliberately
-              // flattens everything above the cap, so a bush and a redwood
-              // read identically there and could not be told apart.
-              "MAX swseT.x, %s.%s, swsec.x;\n"              // raw height >= 0
-              "MAD swseT.x, swseT.x, -swseq.y, swsec.y;\n"  // 1 - h/pushMax
-              "MAX swseT.x, swseT.x, swsec.x;\n"            // clamp at 0
-              "MUL swseU.y, swseU.y, swseT.x;\n"
-              "MUL swseU.y, swseU.y, swseT.w;\n"            // keep the base planted
-              "MUL swseU.x, swseU.x, swseU.w;\n"            // normalise
-              "MUL swseU.z, swseU.z, swseU.w;\n"
-              "MAD %s.%s, swseU.x, swseU.y, %s.%s;\n"
-              "MAD %s.%s, swseU.z, swseU.y, %s.%s;\n",
-              wdst, p1, p1, wdst, p2, p2,
-              dst, up,
-              wdst, p1, wdst, p1,
-              wdst, p2, wdst, p2);
-    }
-
-    // Declarations go straight after the "!!ARBvp1.0" header rather than after
-    // an existing PARAM line - not every program has one, and declaration
-    // order among themselves does not matter.
-    const char* hdrEnd = strchr(src, '\n');
-    if (!hdrEnd) { free(src); return false; }
-    hdrEnd++;
-    if (hdrEnd > insertAfter) { free(src); return false; }
-    const char* paramEnd = hdrEnd;
-    const char* addEnd   = insertAfter;
-
-    // Per-plant phase seed. Programs 3/4 carry each plant's world transform in
-    // VERTEX ATTRIBUTES, and with the position's w = 1 the translation lands
-    // in attrib[1].w - i.e. that plant's world X. Using it as a phase offset
-    // is what stops every plant swaying in lockstep.
-    //
-    // Programs WITHOUT an instance matrix (static geometry) get a constant
-    // seed instead. Seeding those from vertex position would give every vertex
-    // of one mesh a different phase and tear the mesh apart.
+    //  - Cg places the texture projections (DP4 Rn.x, vertex.attrib[0], c[k]) where it
+    //    likes, often first. Anchoring on the first reader then swayed a single number
+    //    and read components nothing had written: inf * 0 is not 0, so vertices were
+    //    lost for a frame, gate closed or not - walls and characters included.
+    //  - On NVIDIA cards Cg picks the gp5vp profile and the text reads "MUL.F", "ADD.F",
+    //    "DP4.F". The compares against "MUL" and "DP4 " then never matched: the sway went
+    //    in between the scale and the offset (height measured from the wrong origin), and
+    //    no program ever got the push.
+    //  - Programs that use the position as it comes (particles, beams, sky, screen quads)
+    //    have no model space to bend in and are left alone.
+    int why = 0;
     bool instanced = strstr(src, "vertex.attrib[1]") != nullptr;
-    const char* seed = (g_seedMode && instanced) ? "vertex.attrib[1].w" : "swsek.w";
-
-    char inj[512];
-    // A TRIANGLE wave, because ARBvp1.0 has no SIN: fract() gives a sawtooth,
-    // and |2u-1| folds it into a triangle. Displacement is one sway scalar
-    // along a FIXED direction (swsew.xz) scaled by local height - swaying
-    // back and forth. Driving x and z from separate oscillators made the tops
-    // trace an ellipse, which read as the plants rotating rather than blowing.
-    wsprintfA(inj,
-              "MAD swseT.x, %s, swsek.x, swsew.w;\n"   // phase = seed*k + time
-              "FRC swseT.x, swseT.x;\n"                 // 0..1 sawtooth
-              "MAD swseT.y, swseT.x, swsek.y, swsek.z;\n"  // 2u-1  -> -1..1
-              "ABS swseT.y, swseT.y;\n"                 // |2u-1| -> 1..0..1
-              "MAD swseT.y, swseT.y, -swsek.y, swsek.w;\n" // 1-2t -> -1..1..-1
-              // WEIGHT, as SOFT saturation: h / (1 + h/cap).
-              //
-              // Displacement is sway * height, so it grows linearly with plant
-              // size - grass barely moves while a tree swings absurdly. The
-              // first fix was a hard MIN against the cap, but that damps
-              // EVERYTHING taller than the cap equally, so mid-sized plants
-              // lost their motion along with the trees.
-              //
-              // This curve leaves small plants almost untouched (h << cap
-              // gives back ~h) while tall ones asymptote towards the cap, so
-              // trees calm down and undergrowth keeps moving. swsew.y carries
-              // 1/cap, since ARB has RCP but no divide.
-              "MAX swseT.w, %s.%s, swsec.x;\n"          // height >= 0
-              "MUL swseT.x, swseT.w, swsew.y;\n"        // h / cap
-              "ADD swseT.x, swseT.x, swsec.y;\n"        // 1 + h/cap
-              "RCP swseT.x, swseT.x;\n"
-              "MUL swseT.w, swseT.w, swseT.x;\n"        // h / (1 + h/cap)
-              "MUL swseT.z, swseT.y, swseT.w;\n"
-              "MAD %s.%s, swseT.z, swsew.x, %s.%s;\n"
-              "MAD %s.%s, swseT.z, swsew.z, %s.%s;\n",
-              seed, dst, up, dst, h1, dst, h1, dst, h2, dst, h2);
-
-    const char* decl = "PARAM swsew = program.env[0];\n"
-                       "PARAM swsep = program.env[1];\n"   // player xyz, w = 1/radius^2
-                       "PARAM swseq = program.env[2];\n"   // x = push strength
-                       "PARAM swsek = { 0.137, 2.0, -1.0, 1.0 };\n"
-                       "PARAM swsec = { 0.0, 1.0, 0.5, 0.0001 };\n"
-                       "TEMP swseT;\n"
-                       "TEMP swseU;\n";
-    int need = len + (int)strlen(decl) + (int)strlen(inj) + (int)strlen(push) + 16;
-    if (need >= workMax) { free(src); return false; }
-
-    // rebuild:
-    //   [..paramEnd) decl [paramEnd..addEnd) inj [addEnd..worldAfter) push [..]
-    // When the program has no instance transform, worldAfter == addEnd and the
-    // push simply follows the wind block.
-    int o = 0;
-    int n1 = (int)(paramEnd - src);
-    memcpy(work + o, src, n1); o += n1;
-    int nd = (int)strlen(decl); memcpy(work + o, decl, nd); o += nd;
-    int n2 = (int)(addEnd - paramEnd);
-    memcpy(work + o, paramEnd, n2); o += n2;
-    int ni = (int)strlen(inj); memcpy(work + o, inj, ni); o += ni;
-    int n3 = (int)(worldAfter - addEnd);
-    memcpy(work + o, addEnd, n3); o += n3;
-    int np = (int)strlen(push); memcpy(work + o, push, np); o += np;
-    int n4 = len - (int)(worldAfter - src);
-    memcpy(work + o, worldAfter, n4); o += n4;
-    work[o] = 0;
+    int o = SwayBuild(src, len, g_upAxis, g_seedMode && instanced, work, workMax, &why, nullptr);
+    if (!o) { free(src); return false; }
 
     // stash the original before replacing it
     if (g_savedN < MAX_PROGS) {
