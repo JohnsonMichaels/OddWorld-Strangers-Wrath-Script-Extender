@@ -524,6 +524,10 @@ static void DropSaved() {
 
 static void RestoreAll() {
     if (!Resolve()) return;
+    // Put the engine's binding back afterwards, as InjectAll and
+    // InjectionStillLive do: this used to leave the last restored program bound.
+    GLint prev = 0;
+    p_GetProgramivARB(GL_VERTEX_PROGRAM_ARB, GL_PROGRAM_BINDING_ARB, &prev);
     for (int i = 0; i < g_savedN; i++) {
         SavedProg* s = &g_saved[i];
         if (!s->orig) continue;
@@ -532,6 +536,7 @@ static void RestoreAll() {
                            s->origLen, s->orig);
         free(s->orig); s->orig = nullptr;
     }
+    p_BindProgramARB(GL_VERTEX_PROGRAM_ARB, (GLuint)prev);
     while (glGetError() != GL_NO_ERROR) {}
     g_savedN = 0;
     g_injected = 0;
@@ -1131,6 +1136,14 @@ int SWSE_WindClipCamera(float* nearOut, float* farOut, float* fovOut,
                         int* groupOut) {
     if (!p_GetProgramLocalParameterfvARB || !p_BindProgramARB
         || !p_GetProgramivARB || !p_GetProgramStringARB) return 0;
+    // This binds up to 48 programs to read them. Put the engine's own back on
+    // every way out.
+    GLint prevProg = 0;
+    p_GetProgramivARB(0x8620, GL_PROGRAM_BINDING_ARB, &prevProg);
+    struct Rebind {
+        PFN_BINDPROGRAMARB f; GLuint id;
+        ~Rebind() { if (f) f(0x8620, id); }
+    } rebind = { p_BindProgramARB, (GLuint)prevProg };
     // Candidates: programs wind saved (they drew the world - that is how they
     // were captured), then the foliage tracker's known list.
     unsigned cand[48]; int nc = 0;
